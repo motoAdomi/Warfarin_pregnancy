@@ -1,0 +1,562 @@
+---
+title: "Pregnancy incidence among women using warfarin: age-standardized estimates and bootstrap confidence intervals"
+output: html_document
+---
+
+Analysis code for *Incidence of Pregnancy among Women of Childbearing Age Using
+Warfarin: A Nationwide Cohort Study*. It produces Tables 1-3, Tables S7, S9 and
+S10, Figure 1 and Figure S3. Since the analytical dataset cannot be shared due 
+to data use agreement with the data vendors, this analysis code assumes that 
+the user prepares the dataset with all required variables. 
+
+- **Input.** Two datasets (Medicaid, MarketScan), one row per treatment episode:
+  warfarin-exposed episodes and their age-matched unexposed episodes.
+- **Age standardization.** Direct weighting; weights are calculated once from the
+  full data and remain fixed.
+- **Confidence intervals.** Percentile intervals from 10,000 bootstrap replicates.
+  Women are resampled with replacement, and all of a woman's episodes and
+  pregnancies are kept together.
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 1. Settings
+
+```{r settings}
+DATA_DIR <- "data"      # folder with the two datasets
+OUT_DIR  <- "output"
+
+FILES <- c(MAX = "medicaid_cohort.sas7bdat",
+           MS  = "marketscan_cohort.sas7bdat")
+
+VARS <- c(
+  id            = "person_id",             # woman
+  exposed       = "exposed",               # 1 warfarin episode, 0 matched unexposed
+  age           = "age",                   # at index date, years
+  days          = "followup_days",
+  pregnancy     = "pregnancy",             # 1 if pregnancy began during follow-up
+  nonlive       = "nonlive_birth",         # pregnancy outcomes, 1/0
+  sab           = "spontaneous_abortion",  # pregnancy outcomes, 1/0
+  termination   = "termination",           # pregnancy outcomes, 1/0
+  preterm       = "preterm_birth",         # 1/0; NA unless a live birth meeting the enrollment criteria
+  malformation  = "malformation",          # 1/0; NA unless a live birth meeting the enrollment criteria
+  ami           = "ind_ami",               # treatment indications, 1/0
+  af            = "ind_af",                # treatment indications, 1/0
+  chf           = "ind_chf",               # treatment indications, 1/0
+  valve         = "ind_valve",             # treatment indications, 1/0
+  thrombophilia = "ind_thrombophilia",     # treatment indications, 1/0
+  aps           = "ind_aps",               # treatment indications, 1/0
+  dvt           = "ind_dvt",               # treatment indications, 1/0
+  pe            = "ind_pe")                # treatment indications, 1/0
+
+N_BOOT     <- 10000
+SEED       <- 123
+N_CORES    <- 12       # 1 if no parallel processing
+BATCH      <- 10       
+KM_MAX_DAY <- 1140     # last day shown in the figures
+KM_BAND_BY <- 5        # confidence band every 5 days
+```
+
+## 2. Packages
+
+```{r packages}
+for (p in c("haven", "data.table", "Matrix", "ggplot2"))
+  if (!requireNamespace(p, quietly = TRUE)) stop("Please install package: ", p)
+library(data.table)
+library(Matrix)
+library(ggplot2)
+
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+LOG <- file.path(OUT_DIR, "run_log.txt")
+cat("", file = LOG)
+say <- function(...) {                    
+  msg <- paste0(...)
+  cat(msg, "\n", sep = "")
+  cat(msg, "\n", sep = "", file = LOG, append = TRUE)
+}
+say("Run started ", format(Sys.time()), " | ", R.version.string, " | N_BOOT = ", N_BOOT)
+
+available <- parallel::detectCores()
+CORES <- if (is.na(available)) N_CORES else min(N_CORES, available)
+say("Cores used: ", CORES)
+```
+
+## 3. Labels
+
+```{r labels}
+GROUPS <- c("unexp", "exp", "valve", "heart", "thromb", "vte")
+GROUP_LABEL <- c(
+  unexp  = "Unexposed",
+  exp    = "Exposed",
+  valve  = "Valve disorders",
+  heart  = "Acute myocardial infarction/atrial fibrillation/congestive heart failure",
+  thromb = "Thrombophilia/APS",
+  vte    = "VTE")
+DB_LABEL <- c(MAX = "Medicaid", MS = "MarketScan")
+TABLES   <- c("Table 1", "Table 2", "Table 3", "Table S7", "Table S9", "Table S10")
+```
+
+## 4. Data, weights and estimates
+
+```{r functions}
+# Read one dataset, check it, define the indication groups (not mutually exclusive)
+load_data <- function(db) {
+  path <- file.path(DATA_DIR, FILES[[db]])
+  if (!file.exists(path)) stop("Data file not found: ", path)
+  absent <- setdiff(VARS, names(haven::read_sas(path, n_max = 0)))
+  if (length(absent)) stop(FILES[[db]], " lacks: ", paste(absent, collapse = ", "))
+
+  d <- as.data.table(haven::read_sas(path, col_select = tidyselect::all_of(unname(VARS))))
+  d <- d[, lapply(.SD, function(x) { attributes(x) <- NULL; x })]
+  setnames(d, unname(VARS), names(VARS))
+
+  # Missing values are not allowed where they would be used
+  outcome <- c("nonlive", "sab", "termination", "preterm", "malformation")
+  n_na <- vapply(setdiff(names(VARS), outcome), function(v) sum(is.na(d[[v]])), numeric(1))
+  if (any(n_na > 0))
+    stop(db, ": missing values in ", paste(names(n_na)[n_na > 0], collapse = ", "))
+  preg <- d$pregnancy == 1
+  live <- !is.na(d$preterm)
+  if (anyNA(d[preg, .(nonlive, sab, termination)])) stop(db, ": pregnancy outcome missing")
+  if (anyNA(d$malformation[live])) stop(db, ": malformation missing where preterm is recorded")
+
+  member <- d[, list(
+    unexp  = exposed == 0,
+    exp    = exposed == 1,
+    valve  = exposed == 1 & valve == 1,
+    heart  = exposed == 1 & (ami == 1 | af == 1 | chf == 1),
+    thromb = exposed == 1 & (thrombophilia == 1 | aps == 1),
+    vte    = exposed == 1 & (dvt == 1 | pe == 1))]
+
+  id <- match(d$id, unique(d$id))
+  say("  episodes: ", nrow(d), " | women: ", max(id))
+  list(d = d, member = as.list(member), id = id, n_id = max(id))
+}
+
+# Age weight = share of that age in the standard / share in the group
+# keep: ages to which standardization is restricted (others get weight 0)
+age_weight <- function(age, member, standard, keep = NULL) {
+  lev   <- sort(unique(age))
+  k     <- match(age, lev)
+  share <- function(m) tabulate(k[m], length(lev)) / sum(m)
+  w     <- (share(standard) / share(member))[k]
+  w[!member] <- 0
+  if (!is.null(keep)) w[!(age %in% keep)] <- 0
+  w
+}
+
+# Weights for every analysis set (ir / preg / live), group and version (crude / std)
+build_weights <- function(x) {
+  d <- x$d; m <- x$member
+  W <- list()
+
+  # Incidence: all episodes; standard = thrombophilia/APS episodes
+  for (g in GROUPS) {
+    W[[paste("ir", g, "crude")]] <- as.numeric(m[[g]])
+    W[[paste("ir", g, "std")]]   <- age_weight(d$age, m[[g]], m$thromb)
+  }
+
+  # Pregnancy outcomes: standard = thrombophilia/APS pregnancies, ages common to all groups
+  preg <- d$pregnancy == 1
+  mp   <- lapply(m, function(v) v & preg)
+  common <- Reduce(intersect, lapply(mp, function(v) unique(d$age[v])))
+  for (g in GROUPS) {
+    W[[paste("preg", g, "crude")]] <- as.numeric(mp[[g]])
+    W[[paste("preg", g, "std")]]   <- if (g == "thromb") as.numeric(mp[[g]]) else
+      age_weight(d$age, mp[[g]], mp$thromb, common)
+  }
+
+  # Preterm birth and malformations: standard = exposed live births, ages common to both groups
+  live <- !is.na(d$preterm)
+  ml   <- lapply(m[c("unexp", "exp")], function(v) v & live)
+  common <- intersect(unique(d$age[ml$unexp]), unique(d$age[ml$exp]))
+  for (g in c("unexp", "exp")) {
+    W[[paste("live", g, "crude")]] <- as.numeric(ml[[g]])
+    W[[paste("live", g, "std")]]   <- age_weight(d$age, ml[[g]], ml$exp, common)
+  }
+  W
+}
+
+define_estimates <- function() {
+  ir <- CJ(set = "ir", group = GROUPS, version = c("crude", "std"),
+           num = "events", den = "py", scale = 1000, sorted = FALSE)
+  ir[, `:=`(measure = "IR", table = fifelse(version == "std", "Table 1", "Table S7"))]
+
+  po <- CJ(set = "preg", group = GROUPS, version = c("crude", "std"),
+           num = c("nlb", "sab", "ter"), den = "n", scale = 100, sorted = FALSE)
+  po[, `:=`(measure = toupper(num),
+            table = fifelse(version == "std", "Table 2", "Table S9"))]
+
+  lb <- CJ(set = "preg", group = c("unexp", "exp"), version = "crude",
+           num = "lb", den = "n", scale = 100, table = c("Table 3", "Table S10"),
+           sorted = FALSE)
+  lb[, measure := "LB"]
+
+  pt <- CJ(set = "live", group = c("unexp", "exp"), version = c("crude", "std"),
+           num = c("ptb", "mcm"), den = "n", scale = 100, sorted = FALSE)
+  pt[, `:=`(measure = toupper(num),
+            table = fifelse(version == "std", "Table 3", "Table S10"))]
+
+  E <- rbindlist(list(ir, po, lb, pt), use.names = TRUE)
+  E[, `:=`(num_col = paste(set, group, version, num),
+           den_col = paste(set, group, version, den))]
+  E[]
+}
+
+build_sums <- function(x, W) {
+  d <- x$d
+  value <- list(
+    ir   = list(events = d$pregnancy, py = d$days / 365),
+    preg = list(n = rep(1, nrow(d)), nlb = d$nonlive, sab = d$sab,
+                ter = d$termination, lb = 1 - d$nonlive),
+    live = list(n = rep(1, nrow(d)), ptb = d$preterm, mcm = d$malformation))
+  i <- j <- v <- list(); nm <- character()
+  for (key in names(W)) {
+    r <- which(W[[key]] > 0)
+    for (s in names(value[[strsplit(key, " ")[[1]][1]]])) {
+      val <- W[[key]][r] * value[[strsplit(key, " ")[[1]][1]]][[s]][r]
+      nz  <- val != 0
+      nm  <- c(nm, paste(key, s))
+      i[[length(nm)]] <- x$id[r][nz]
+      j[[length(nm)]] <- rep(length(nm), sum(nz))
+      v[[length(nm)]] <- val[nz]
+    }
+  }
+  sparseMatrix(i = unlist(i), j = unlist(j), x = unlist(v),
+               dims = c(x$n_id, length(nm)), dimnames = list(NULL, nm))
+}
+
+# Kaplan-Meier: weighted exits and events by day
+KM_CURVES <- as.vector(outer(GROUPS, c("crude", "std"),
+                             function(g, v) paste("ir", g, v)))
+KM_LEN    <- KM_MAX_DAY + 2L
+build_km <- function(x, W) {
+  day <- pmin(as.integer(ceiling(x$d$days)), KM_MAX_DAY + 1L)
+  one <- function(event_only) {
+    i <- j <- v <- list()
+    for (c in seq_along(KM_CURVES)) {
+      w <- W[[KM_CURVES[c]]]
+      r <- which(w > 0 & (!event_only | x$d$pregnancy == 1))
+      i[[c]] <- x$id[r]; j[[c]] <- (c - 1L) * KM_LEN + day[r] + 1L; v[[c]] <- w[r]
+    }
+    sparseMatrix(i = unlist(i), j = unlist(j), x = unlist(v),
+                 dims = c(x$n_id, KM_LEN * length(KM_CURVES)))
+  }
+  list(exit = one(FALSE), event = one(TRUE))
+}
+
+# Cumulative incidence (%) and number at risk, days 0..KM_MAX_DAY, one column per curve
+km_curve <- function(exit, event) {
+  exit    <- matrix(as.vector(exit),  nrow = KM_LEN)
+  event   <- matrix(as.vector(event), nrow = KM_LEN)
+  at_risk <- apply(exit, 2, function(z) rev(cumsum(rev(z))))
+  haz     <- ifelse(at_risk > 0, event / at_risk, 0)
+  list(cif     = (100 * (1 - apply(1 - haz, 2, cumprod)))[-KM_LEN, , drop = FALSE],
+       at_risk = at_risk[-KM_LEN, , drop = FALSE])
+}
+```
+
+## 5. Bootstrap
+
+```{r bootstrap}
+# Rates and proportions from the weighted sums S, then the four IRRs
+ratios <- function(S, E) {
+  R <- E$scale * S[E$num_col, , drop = FALSE] / S[E$den_col, , drop = FALSE]
+  std_ir <- function(g) R[which(E$table == "Table 1" & E$group == g), ]
+  rbind(R,
+        std_ir("exp")    / std_ir("unexp"),
+        std_ir("heart")  / std_ir("valve"),
+        std_ir("thromb") / std_ir("valve"),
+        std_ir("vte")    / std_ir("valve"))
+}
+
+# One batch of replicates: draw women with replacement (one seed per replicate)
+boot_batch <- function(reps, BOOT) {
+  n <- BOOT$n_id
+  draws <- vapply(reps, function(b) {
+    set.seed(BOOT$seeds[b], kind = "Mersenne-Twister", sample.kind = "Rejection")
+    as.numeric(tabulate(sample.int(n, n, replace = TRUE), n))
+  }, numeric(n))
+  S <- as.matrix(crossprod(BOOT$M, draws))
+  rownames(S) <- colnames(BOOT$M)
+  k <- km_curve(as.matrix(crossprod(BOOT$KM$exit, draws)),
+                as.matrix(crossprod(BOOT$KM$event, draws)))
+  list(reps = reps, B = ratios(S, BOOT$E), BK = k$cif[BOOT$band_day + 1, ])
+}
+boot_worker <- function(reps) boot_batch(reps, BOOT)   # BOOT is copied to each core
+
+# One R process per core
+start_workers <- function(BOOT) {
+  cl <- tryCatch(parallel::makeCluster(CORES), error = function(e) {
+    say("  NOTE: parallel processing unavailable; using one core.")
+    NULL
+  })
+  if (is.null(cl)) return(NULL)
+  parallel::clusterCall(cl, .libPaths, .libPaths())
+  parallel::clusterEvalQ(cl, { library(Matrix); NULL })
+  parallel::clusterExport(cl, c("boot_batch", "ratios", "km_curve", "KM_LEN", "KM_CURVES"),
+                          envir = environment(boot_batch))
+  parallel::clusterExport(cl, "BOOT", envir = environment())
+  cl
+}
+
+# All replicates
+run_bootstrap <- function(BOOT, n_est) {
+  B  <- matrix(NA_real_, n_est, N_BOOT)
+  BK <- matrix(NA_real_, length(BOOT$band_day) * length(KM_CURVES), N_BOOT)
+  t0 <- Sys.time()
+  cl <- if (CORES > 1) start_workers(BOOT)
+  if (!is.null(cl)) on.exit(parallel::stopCluster(cl))
+  batches <- split(seq_len(N_BOOT), ceiling(seq_len(N_BOOT) / BATCH))
+  rounds  <- split(batches, ceiling(seq_along(batches) / max(100, 8 * CORES)))
+  for (r in rounds) {
+    done <- if (is.null(cl)) lapply(r, boot_batch, BOOT) else
+      parallel::clusterApplyLB(cl, r, boot_worker)
+    for (z in done) { B[, z$reps] <- z$B; BK[, z$reps] <- z$BK }
+    say("  replicate ", max(unlist(r)), " of ", N_BOOT, " (",
+        round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), " min)")
+  }
+  list(B = B, BK = BK)
+}
+
+# Everything for one database
+run_database <- function(db) {
+  say("\n", DB_LABEL[[db]])
+  x  <- load_data(db)
+  W  <- build_weights(x)
+  E  <- define_estimates()
+  M  <- build_sums(x, W)
+  KM <- build_km(x, W)
+
+  # Point estimates
+  S0  <- as.matrix(colSums(M))
+  est <- ratios(S0, E)[, 1]
+  km0 <- km_curve(colSums(KM$exit), colSums(KM$event))
+
+  # Bootstrap, 2.5th and 97.5th percentiles
+  set.seed(SEED, kind = "Mersenne-Twister", sample.kind = "Rejection")
+  band_day <- seq(0, KM_MAX_DAY, by = KM_BAND_BY)
+  BOOT <- list(M = M, KM = KM, E = E, n_id = x$n_id, band_day = band_day,
+               seeds = sample.int(.Machine$integer.max, N_BOOT))
+  boot <- run_bootstrap(BOOT, length(est))
+  B <- boot$B
+  B[!is.finite(B)] <- NA
+  ci <- apply(B, 1, quantile, probs = c(0.025, 0.975), names = FALSE, na.rm = TRUE)
+  kq <- apply(boot$BK, 1, quantile, probs = c(0.025, 0.975), names = FALSE, na.rm = TRUE)
+
+  # Estimates with observed and weighted counts
+  res <- rbind(
+    E[, .(table, group, measure)],
+    data.table(table = "Table 1", group = c("exp", "heart", "thromb", "vte"),
+               measure = "IRR"))
+  res[, `:=`(db = db, est = est, lo = ci[1, ], hi = ci[2, ])]
+  k <- seq_len(nrow(E))
+  res[k, `:=`(n_observed     = S0[sub(" std ", " crude ", E$num_col), 1],
+              n_weighted     = S0[E$num_col, 1],
+              denom_weighted = S0[E$den_col, 1])]
+
+  # Kaplan-Meier curves and bands
+  key <- tstrsplit(KM_CURVES, " ")
+  km_line <- data.table(
+    db = db, group = rep(key[[2]], each = KM_MAX_DAY + 1),
+    version = rep(key[[3]], each = KM_MAX_DAY + 1),
+    day = rep(0:KM_MAX_DAY, length(KM_CURVES)),
+    cif = as.vector(km0$cif), at_risk = as.vector(km0$at_risk))
+  km_band <- data.table(
+    db = db, group = rep(key[[2]], each = length(band_day)),
+    version = rep(key[[3]], each = length(band_day)),
+    day = rep(band_day, length(KM_CURVES)), lo = kq[1, ], hi = kq[2, ])
+
+  episodes <- data.table(db = db, group = GROUPS,
+                         episodes = vapply(x$member[GROUPS], sum, numeric(1)))
+  list(res = res, km_line = km_line, km_band = km_band, episodes = episodes)
+}
+
+fmt <- function(e, l, h, d) sprintf("%.*f (%.*f\u2013%.*f)", d, e, d, l, d, h)
+
+flag_small_cells <- function(D) {
+  D[, small_cell := ""]
+  D[db == "MAX" & (between(n_observed, 1, 10) | between(round(n_weighted), 1, 10)),
+    small_cell := "count < 11"]
+  rest <- dcast(D[measure %in% c("NLB", "SAB", "TER")], table + db + group ~ measure,
+                value.var = c("n_observed", "n_weighted"))
+  rest[, hide := between(n_observed_NLB - n_observed_SAB - n_observed_TER, 1, 10) |
+         between(round(n_weighted_NLB) - round(n_weighted_SAB) - round(n_weighted_TER), 1, 10)]
+  D[rest[db == "MAX" & hide == TRUE], on = .(table, db, group),
+    small_cell := fifelse(measure == "NLB",
+                          "stillbirth + ectopic < 11 can be back-calculated", small_cell)]
+  D[]
+}
+
+order_rows <- function(D) {
+  D[, `:=`(table = factor(table, TABLES), db = factor(db, names(FILES)),
+           group = factor(group, GROUPS),
+           measure = factor(measure, c("IR", "IRR", "LB", "NLB", "SAB", "TER", "PTB", "MCM")))]
+  setorder(D, table, db, group, measure)
+  D[]
+}
+```
+
+## 6. Run
+
+```{r run}
+out      <- lapply(names(FILES), run_database)
+RES      <- rbindlist(lapply(out, `[[`, "res"))
+KM_LINE  <- rbindlist(lapply(out, `[[`, "km_line"))
+KM_BAND  <- rbindlist(lapply(out, `[[`, "km_band"))
+EPISODES <- rbindlist(lapply(out, `[[`, "episodes"))
+
+RES <- order_rows(flag_small_cells(RES))
+RES[, estimate := fmt(est, lo, hi, fifelse(measure == "IRR", 2L, 1L))]
+
+fwrite(RES[, .(table, database = DB_LABEL[as.character(db)],
+               group = GROUP_LABEL[as.character(group)], measure, estimate, small_cell,
+               n_observed, n_weighted = round(n_weighted, 1),
+               denom_weighted = round(denom_weighted, 1), est, lo, hi)],
+       file.path(OUT_DIR, "All_estimates.csv"), bom = TRUE)
+if (any(RES$small_cell != ""))
+  say("\nMedicaid cells needing suppression review: ",
+      paste(RES[small_cell != "", paste(table, group, measure)], collapse = "; "))
+```
+
+## 7. Tables
+
+```{r tables}
+num <- function(x) format(round(x), big.mark = ",", trim = TRUE)
+MEASURE_LABEL <- c(NLB = "Non-live birth", SAB = "Spontaneous abortion", TER = "Termination")
+
+# Tables 1 and S7: episodes, pregnancies, person-years, IR (and IRR)
+incidence_table <- function(tab) {
+  T0 <- data.table(Group = GROUP_LABEL[GROUPS])
+  for (d0 in names(FILES)) {
+    ir  <- RES[table == tab & db == d0 & measure == "IR"][match(GROUPS, group)]
+    irr <- RES[table == tab & db == d0 & measure == "IRR"][match(GROUPS, group)]
+    add <- data.table(
+      num(EPISODES[db == d0][match(GROUPS, group)]$episodes),
+      num(ir$n_weighted), num(ir$denom_weighted), ir$estimate)
+    setnames(add, paste(DB_LABEL[[d0]], c("N of treatment episodes", "N pregnancies",
+                                          "Total PYs", "IR per 1,000 PYs (95% CI)")))
+    if (tab == "Table 1")
+      add[, paste(DB_LABEL[[d0]], "IRR (95% CI)") :=
+            fifelse(is.na(irr$estimate), "Ref.", irr$estimate)]
+    T0 <- cbind(T0, add)
+  }
+  T0
+}
+
+# Tables 2 and S9: total pregnancies, then N and % for each outcome
+outcome_table <- function(tab) {
+  T0 <- data.table(Group = GROUP_LABEL[GROUPS])
+  for (d0 in names(FILES)) for (m0 in names(MEASURE_LABEL)) {
+    z <- RES[table == tab & db == d0 & measure == m0][match(GROUPS, group)]
+    if (m0 == "NLB") T0[, paste(DB_LABEL[[d0]], "Total N") := num(z$denom_weighted)]
+    T0[, paste(DB_LABEL[[d0]], MEASURE_LABEL[[m0]], c("N", "% (95% CI)")) :=
+         .(num(z$n_weighted), z$estimate)]
+  }
+  T0
+}
+
+# Tables 3 and S10: live births, preterm birth, malformations
+livebirth_table <- function(tab) {
+  T0 <- data.table(Outcome = c("Livebirth",
+    "Livebirth that met the continuous enrollment criteria",
+    "Preterm birth", "Major congenital malformations"))
+  for (d0 in names(FILES)) for (g0 in c("exp", "unexp")) {
+    z   <- RES[table == tab & db == d0 & group == g0][match(c("LB", "PTB", "MCM"), measure)]
+    lab <- paste0(DB_LABEL[[d0]], " ", GROUP_LABEL[[g0]], " (N=", num(z$denom_weighted[1]), ")")
+    T0[, paste(lab, c("N", "% (95% CI)")) := .(
+      num(c(z$n_weighted[1], z$denom_weighted[2], z$n_weighted[2:3])),
+      c(z$estimate[1], "", z$estimate[2:3]))]
+  }
+  T0
+}
+
+for (tab in TABLES) {
+  T0 <- if (tab %in% c("Table 1", "Table S7")) incidence_table(tab) else
+        if (tab %in% c("Table 2", "Table S9")) outcome_table(tab) else livebirth_table(tab)
+  fwrite(T0, file.path(OUT_DIR, paste0(gsub(" ", "_", tab), ".csv")), bom = TRUE)
+}
+```
+
+## 8. Figures
+
+Figure 1 is age-standardized; Figure S3 is not.
+
+```{r figures}
+COLOURS <- list(
+  two  = c(exp = "#F8766D", unexp = "#00BFC4"),
+  four = c(heart = "#F8766D", valve = "#7CAE00", thromb = "#00BFC4", vte = "#C77CFF"))
+KM_LABEL <- c(exp = "Exposed", unexp = "Unexposed (baseline rate)",
+              heart = "Heart-related indications", valve = "Valve disorders",
+              thromb = "Thrombophilia/APS", vte = "VTE")
+RISK_LABEL <- c(exp = "Exposed", unexp = "Unexposed", heart = "Heart-related",
+                valve = "Valve", thromb = "Thromb./APS", vte = "VTE")
+
+# One panel: curves with bands (top) and numbers at risk (bottom)
+km_panel <- function(d0, v0, cols, ymax, tag) {
+  g0 <- names(cols)
+  L  <- KM_LINE[db == d0 & version == v0 & group %in% g0]
+  R  <- KM_BAND[db == d0 & version == v0 & group %in% g0]
+  N  <- L[day %% 90 == 0 & day <= 1080]
+  for (z in list(L, R)) z[, group := factor(group, g0)]
+  N[, group := factor(group, rev(g0))]
+  sx <- scale_x_continuous("Time since index date* (days)",
+                           breaks = seq(0, 1080, 90), limits = c(-40, KM_MAX_DAY))
+  inside <- if (packageVersion("ggplot2") >= "3.5.0")
+    theme(legend.position = "inside", legend.position.inside = c(0.02, 0.98)) else
+    theme(legend.position = c(0.02, 0.98))
+  p1 <- ggplot() +
+    geom_ribbon(data = R, aes(day, ymin = lo, ymax = hi, fill = group), alpha = 0.12) +
+    geom_step(data = L, aes(day, cif, colour = group), linewidth = 0.8) +
+    scale_colour_manual(values = cols, labels = KM_LABEL[g0], name = NULL) +
+    scale_fill_manual(values = cols, labels = KM_LABEL[g0], name = NULL) +
+    sx + scale_y_continuous("Cumulative incidence of pregnancy (%)") +
+    coord_cartesian(ylim = c(0, ymax)) + labs(title = tag) + theme_bw(base_size = 11) +
+    inside + theme(legend.justification = c(0, 1), legend.background = element_blank(),
+                   plot.title = element_text(face = "bold"))
+  p2 <- ggplot(N, aes(day, group, label = format(round(at_risk), trim = TRUE),
+                      colour = group)) +
+    geom_text(size = 2.5, show.legend = FALSE) +
+    scale_colour_manual(values = cols) + sx + labs(y = NULL, title = "Number at risk") +
+    scale_y_discrete(labels = RISK_LABEL) + theme_bw(base_size = 11) +
+    theme(plot.title = element_text(size = 10), panel.grid = element_blank())
+  a <- ggplotGrob(p1); b <- ggplotGrob(p2)
+  a$widths <- b$widths <- grid::unit.pmax(a$widths, b$widths)
+  list(a, b)
+}
+
+# A, B = Medicaid; C, D = MarketScan; left = exposed vs. unexposed, right = by indication
+draw_figure <- function(v0, ymax, file) {
+  P <- list(km_panel("MAX", v0, COLOURS$two,  ymax[["MAX"]], "A"),
+            km_panel("MAX", v0, COLOURS$four, ymax[["MAX"]], "B"),
+            km_panel("MS",  v0, COLOURS$two,  ymax[["MS"]],  "C"),
+            km_panel("MS",  v0, COLOURS$four, ymax[["MS"]],  "D"))
+  draw <- function() {
+    grid::grid.newpage()
+    grid::pushViewport(grid::viewport(layout = grid::grid.layout(
+      4, 2, heights = grid::unit(c(3, 1.25, 3, 1.25), "null"))))
+    for (i in 1:4) for (part in 1:2) {
+      grid::pushViewport(grid::viewport(layout.pos.row = 2 * ((i - 1) %/% 2) + part,
+                                        layout.pos.col = (i - 1) %% 2 + 1))
+      grid::grid.draw(P[[i]][[part]])
+      grid::popViewport()
+    }
+  }
+  png(file.path(OUT_DIR, paste0(file, ".png")), 14, 11, units = "in", res = 300)
+  draw(); invisible(dev.off())
+  pdf(file.path(OUT_DIR, paste0(file, ".pdf")), 14, 11); draw(); invisible(dev.off())
+}
+
+draw_figure("std",   c(MAX = 10, MS = 6), "Figure_1")
+draw_figure("crude", c(MAX = 10, MS = 6), "Figure_S3")
+fwrite(merge(KM_LINE[day %% KM_BAND_BY == 0], KM_BAND,
+             by = c("db", "group", "version", "day")),
+       file.path(OUT_DIR, "KM_curves.csv"))
+
+say("\nFinished ", format(Sys.time()), ". Results are in: ", normalizePath(OUT_DIR))
+```
+
+```{r session}
+sessionInfo()
+```
